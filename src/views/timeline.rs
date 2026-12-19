@@ -5,7 +5,12 @@ use crate::{
 };
 use fedibelt_sdk::{Post, PostAction};
 use gpui::{prelude::*, *};
-pub fn render(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl IntoElement {
+pub fn render(
+    b: &Bench,
+    cx: &mut Context<Bench>,
+    menu_visible: bool,
+    inspector_fits: bool,
+) -> impl IntoElement {
     let t = b.theme();
     let weak = cx.weak_entity();
     let list_state = b.list.clone();
@@ -15,7 +20,17 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl In
         .h_full()
         .flex()
         .flex_col()
-        .child(toolbar(b, cx, menu_visible))
+        .child(toolbar(b, cx, menu_visible, inspector_fits))
+        .when(!inspector_fits && b.compact_filters, |d| {
+            d.child(
+                div()
+                    .p_3()
+                    .bg(t.panel)
+                    .border_b_1()
+                    .border_color(t.line)
+                    .child(crate::views::widgets::filters(b, cx)),
+            )
+        })
         .when(!b.failures.is_empty() && b.view == View::Home, |d| {
             d.child(
                 div()
@@ -45,7 +60,15 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl In
             d.child(
                 button(
                     "new-posts",
-                    format!("{} new posts · Show", b.new_posts.len()),
+                    format!(
+                        "{} new {} · Show",
+                        b.new_posts.len(),
+                        if b.new_posts.len() == 1 {
+                            "post"
+                        } else {
+                            "posts"
+                        }
+                    ),
                     t,
                 )
                 .w_full()
@@ -88,7 +111,12 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl In
         })
         .when(b.view == View::Home, |d| d.child(footer(b, cx)))
 }
-fn toolbar(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl IntoElement {
+fn toolbar(
+    b: &Bench,
+    cx: &mut Context<Bench>,
+    menu_visible: bool,
+    inspector_fits: bool,
+) -> impl IntoElement {
     let t = b.theme();
     let name = b
         .account
@@ -144,9 +172,14 @@ fn toolbar(b: &Bench, cx: &mut Context<Bench>, menu_visible: bool) -> impl IntoE
         .child(
             button("filters", "", t)
                 .child(icon("filter", t))
-                .on_click(cx.listener(|b, _, _, cx| {
-                    b.prefs.widgets_visible = !b.prefs.widgets_visible;
-                    b.save();
+                .on_click(cx.listener(move |b, _, _, cx| {
+                    if inspector_fits {
+                        b.prefs.widgets_visible = !b.prefs.widgets_visible;
+                        b.save();
+                    } else {
+                        b.compact_filters = !b.compact_filters;
+                    }
+
                     cx.notify()
                 })),
         )
@@ -267,7 +300,7 @@ fn settings(b: &Bench, cx: &mut Context<Bench>) -> impl IntoElement {
     div().p_4().flex().flex_col().gap_3()
         .child(section("APPEARANCE",t)).child(button("theme",if b.prefs.dark{"Switch to light theme"}else{"Switch to dark theme"},t).border_1().border_color(t.line).on_click(cx.listener(|b,_,_,cx|{b.prefs.dark = !b.prefs.dark;b.save();cx.notify()})))
         .child(section("ACCOUNTS",t)).when(b.service.demo_mode,|d|d.child("Demo accounts are provided by Fedibelt. Authentication is unavailable in offline mode."))
-        .when(!b.service.demo_mode,|d|d.children(b.service.client.sources().iter().map(|source|{let owned=source.clone();let browser=matches!(source.protocol,fedibelt_sdk::Protocol::Mastodon|fedibelt_sdk::Protocol::Pixelfed|fedibelt_sdk::Protocol::Misskey);div().border_b_1().border_color(t.line).py_2().flex().items_center().justify_between().child(div().flex().flex_col().child(platform(source.protocol)).child(div().text_size(px(11.)).text_color(t.muted).child(source.endpoint.clone()))).child(if browser{button(SharedString::from(source.id.clone()),"Connect",t).on_click(cx.listener(move|b,_,_,cx|b.authorize(owned.clone(),cx)))}else{button(SharedString::from(source.id.clone()),"Browser auth unavailable",t).opacity(0.5)})})))
+        .when(!b.service.demo_mode,|d|d.children(b.service.client.sources().iter().map(|source|{let owned=source.clone();let browser=matches!(source.protocol,fedibelt_sdk::Protocol::Mastodon|fedibelt_sdk::Protocol::Pixelfed|fedibelt_sdk::Protocol::Misskey);div().border_b_1().border_color(t.line).py_2().flex().items_center().justify_between().child(div().flex().flex_col().child(platform(source.protocol)).child(div().text_size(px(11.)).text_color(t.muted).child(source.endpoint.clone()))).child(if browser{button(SharedString::from(source.id.clone()),"Connect",t).on_click(cx.listener(move|b,_,_,cx|b.authorize(owned.clone(),cx)))}else{button(SharedString::from(source.id.clone()),"Terminal authentication",t).opacity(0.5)})})))
         .when(b.auth_task.is_some(),|d|d.child(button("cancel-auth","Cancel authorization",t).on_click(cx.listener(|b,_,_,cx|{if let Some(task)=b.auth_task.take(){task.abort();}cx.notify()}))))
         .child(section("CAPABILITIES",t)).child("Mute, block and report are unavailable in Fedibelt 0.2.0.")
 }
@@ -370,6 +403,7 @@ fn post_row(b: &Bench, p: &Post, cx: &mut Context<Bench>) -> impl IntoElement {
     let reveal_id = id.clone();
     let saved = p.clone();
     let context_id = id.clone();
+    let copy_content = p.content.clone();
     let timestamp = p
         .published_at
         .get(11..16)
@@ -393,8 +427,7 @@ fn post_row(b: &Bench, p: &Post, cx: &mut Context<Bench>) -> impl IntoElement {
         .when(selected, |d| d.bg(t.selected))
         .hover(move |d| d.bg(if selected { t.selected } else { t.panel }))
         .on_click(cx.listener(move |b, _, _, cx| {
-            b.selected = Some(select_id.clone());
-            cx.notify()
+            b.select_post(select_id.clone(), cx);
         }))
         .flex()
         .gap_3()
@@ -468,7 +501,7 @@ fn post_row(b: &Bench, p: &Post, cx: &mut Context<Bench>) -> impl IntoElement {
                         div()
                             .text_size(px(14.))
                             .line_height(px(21.))
-                            .child(p.content.clone()),
+                            .child(selectable_text(b, p, cx)),
                     )
                     .children(p.attachments.iter().enumerate().map(|(index, a)| {
                         let url = a.url.clone();
@@ -625,8 +658,67 @@ fn post_row(b: &Bench, p: &Post, cx: &mut Context<Bench>) -> impl IntoElement {
                             .border_color(t.line)
                             .p_2()
                             .text_size(px(12.))
-                            .child("Mute, block and report unavailable for this source."),
+                            .when(!sensitive, |d| {
+                                d.child(
+                                    button("copy-post", "Copy post text", t)
+                                        .w_full()
+                                        .justify_start()
+                                        .on_click(move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_content.clone(),
+                                            ))
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_color(t.muted)
+                                    .child("Mute, block and report unavailable for this source."),
+                            ),
                     )
                 }),
         )
+}
+
+fn selectable_text(b: &Bench, p: &Post, cx: &mut Context<Bench>) -> impl IntoElement {
+    let selected = b
+        .text_selection
+        .as_ref()
+        .filter(|(id, _, _)| id == &p.id)
+        .map(|(_, a, z)| (*a).min(*z)..(*a).max(*z));
+    let (text, layout) = crate::components::linked_text(&p.content, b.theme(), selected);
+    let anchor_layout = layout.clone();
+    let anchor_id = p.id.clone();
+    let move_id = p.id.clone();
+    let len = p.content.len();
+    div()
+        .cursor(CursorStyle::IBeam)
+        .child(text)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |b, e: &MouseDownEvent, window, cx| {
+                let index = anchor_layout
+                    .index_for_position(e.position)
+                    .unwrap_or_else(|index| index)
+                    .min(len);
+                b.focus.focus(window);
+                b.text_selection = Some((anchor_id.clone(), index, index));
+                cx.notify();
+            }),
+        )
+        .on_mouse_move(cx.listener(move |b, e: &MouseMoveEvent, _, cx| {
+            if e.dragging()
+                && let Some((id, _, end)) = &mut b.text_selection
+                && *id == move_id
+            {
+                let index = layout
+                    .index_for_position(e.position)
+                    .unwrap_or_else(|index| index)
+                    .min(len);
+                if *end != index {
+                    *end = index;
+                    cx.notify();
+                }
+            }
+        }))
 }

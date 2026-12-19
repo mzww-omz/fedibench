@@ -96,6 +96,14 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>) -> impl IntoElement {
                                     )
                                     .child(section("PUBLISHED", t))
                                     .child(p.published_at.clone())
+                                    .when_some(
+                                        b.thread.as_ref().filter(|(id, _, _)| id == &p.id),
+                                        |d, (_, ancestors, replies)| {
+                                            d.child(section("CONVERSATION", t)).child(format!(
+                                                "{ancestors} earlier · {replies} replies"
+                                            ))
+                                        },
+                                    )
                             } else {
                                 div()
                                     .pt_3()
@@ -145,7 +153,7 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>) -> impl IntoElement {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .py_2()
+                                    .py_1()
                                     .child(div().size(px(6.)).rounded(px(3.)).bg(color))
                                     .child(
                                         div()
@@ -178,81 +186,76 @@ pub fn render(b: &Bench, cx: &mut Context<Bench>) -> impl IntoElement {
                                     cx.notify()
                                 })),
                         )
-                        .when(b.prefs.filters_open, |d| {
-                            d.child(
-                                div()
-                                    .pt_3()
-                                    .child(section("PLATFORM", t))
-                                    .child(
-                                        div().flex().flex_wrap().gap_1().pt_2().children(
-                                            [
-                                                None,
-                                                Some(Protocol::Mastodon),
-                                                Some(Protocol::Misskey),
-                                                Some(Protocol::Atproto),
-                                                Some(Protocol::Nostr),
-                                                Some(Protocol::Pixelfed),
-                                                Some(Protocol::Lemmy),
-                                            ]
-                                            .into_iter()
-                                            .map(|p| {
-                                                let label = p.map(platform).unwrap_or("All");
-                                                button(label, label, t)
-                                                    .border_1()
-                                                    .border_color(t.line)
-                                                    .when(b.platform == p, |d| {
-                                                        d.bg(t.selected).text_color(t.accent)
-                                                    })
-                                                    .on_click(cx.listener(move |b, _, _, cx| {
-                                                        b.platform = p;
-                                                        b.filter();
-                                                        cx.notify()
-                                                    }))
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        button(
-                                            "media-filter",
-                                            if b.media_only {
-                                                "✓  Media only"
-                                            } else {
-                                                "□  Media only"
-                                            },
-                                            t,
-                                        )
-                                        .w_full()
-                                        .justify_start()
-                                        .on_click(
-                                            cx.listener(|b, _, _, cx| {
-                                                b.media_only = !b.media_only;
-                                                b.filter();
-                                                cx.notify()
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        button(
-                                            "repost-filter",
-                                            if b.hide_reposts {
-                                                "✓  Hide reposts"
-                                            } else {
-                                                "□  Hide reposts"
-                                            },
-                                            t,
-                                        )
-                                        .w_full()
-                                        .justify_start()
-                                        .on_click(
-                                            cx.listener(|b, _, _, cx| {
-                                                b.hide_reposts = !b.hide_reposts;
-                                                b.filter();
-                                                cx.notify()
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        }),
+                        .when(b.prefs.filters_open, |d| d.child(filters(b, cx))),
                 ),
+        )
+}
+
+pub fn filters(b: &Bench, cx: &mut Context<Bench>) -> impl IntoElement {
+    let t = b.theme();
+    div()
+        .pt_3()
+        .child(section("PLATFORM", t))
+        .child(
+            div().flex().flex_wrap().gap_1().pt_2().children(
+                [
+                    None,
+                    Some(Protocol::Mastodon),
+                    Some(Protocol::Misskey),
+                    Some(Protocol::Atproto),
+                    Some(Protocol::Nostr),
+                    Some(Protocol::Pixelfed),
+                    Some(Protocol::Lemmy),
+                ]
+                .into_iter()
+                .map(|p| {
+                    let label = p.map(platform).unwrap_or("All");
+                    button(label, label, t)
+                        .border_1()
+                        .border_color(t.line)
+                        .when(b.platform == p, |d| d.bg(t.selected).text_color(t.accent))
+                        .on_click(cx.listener(move |b, _, _, cx| {
+                            b.platform = p;
+                            b.filter();
+                            cx.notify()
+                        }))
+                }),
+            ),
+        )
+        .child(
+            button(
+                "media-filter",
+                if b.media_only {
+                    "✓  Media only"
+                } else {
+                    "□  Media only"
+                },
+                t,
+            )
+            .w_full()
+            .justify_start()
+            .on_click(cx.listener(|b, _, _, cx| {
+                b.media_only = !b.media_only;
+                b.filter();
+                cx.notify()
+            })),
+        )
+        .child(
+            button(
+                "repost-filter",
+                if b.hide_reposts {
+                    "✓  Hide reposts"
+                } else {
+                    "□  Hide reposts"
+                },
+                t,
+            )
+            .w_full()
+            .justify_start()
+            .on_click(cx.listener(|b, _, _, cx| {
+                b.hide_reposts = !b.hide_reposts;
+                b.filter();
+                cx.notify()
+            })),
         )
 }

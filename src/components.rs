@@ -53,6 +53,9 @@ pub fn button(
         .rounded(px(3.))
         .text_size(px(12.))
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |d| d.border_1().border_color(t.accent))
         .hover(move |s| s.bg(t.hover))
         .active(move |s| s.bg(t.selected))
         .child(label.into())
@@ -63,4 +66,60 @@ pub fn section(label: &str, t: Theme) -> Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(t.muted)
         .child(label.to_owned())
+}
+
+/// Native text runs make external HTTP(S) links clickable while retaining wrapping.
+pub fn linked_text(
+    content: &str,
+    t: Theme,
+    selection: Option<std::ops::Range<usize>>,
+) -> (gpui::InteractiveText, gpui::TextLayout) {
+    let mut links = Vec::new();
+    let mut ranges = Vec::new();
+    let mut offset = 0;
+    for word in content.split_whitespace() {
+        let Some(found) = content[offset..].find(word) else {
+            break;
+        };
+        let start = offset + found;
+        offset = start + word.len();
+        let cleaned = word.trim_end_matches(['.', ',', ')', ';', '!', '?']);
+        if cleaned.starts_with("https://") || cleaned.starts_with("http://") {
+            links.push(cleaned.to_owned());
+            ranges.push(start..start + cleaned.len());
+        }
+    }
+    let style = gpui::HighlightStyle {
+        color: Some(t.accent.into()),
+        underline: Some(gpui::UnderlineStyle {
+            color: Some(t.accent.into()),
+            thickness: px(1.),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+    let highlights = if let Some(range) = selection.filter(|range| {
+        !range.is_empty()
+            && range.end <= content.len()
+            && content.is_char_boundary(range.start)
+            && content.is_char_boundary(range.end)
+    }) {
+        vec![(
+            range,
+            gpui::HighlightStyle {
+                background_color: Some(t.accent.into()),
+                color: Some(t.canvas.into()),
+                ..Default::default()
+            },
+        )]
+    } else {
+        ranges.iter().cloned().map(|r| (r, style)).collect()
+    };
+    let text = gpui::StyledText::new(content.to_owned()).with_highlights(highlights);
+    let layout = text.layout().clone();
+    (
+        gpui::InteractiveText::new("linked-content", text)
+            .on_click(ranges, move |i, _, cx| cx.open_url(&links[i])),
+        layout,
+    )
 }

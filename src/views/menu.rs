@@ -37,6 +37,9 @@ pub fn row(
         })
         .hover(move |d| d.bg(t.hover))
         .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus(move |d| d.border_1().border_color(t.accent))
         .child(icon(glyph, t))
         .child(label.into())
 }

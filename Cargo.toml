@@ -14,3 +14,5 @@ anyhow = "1"
 unicode-segmentation = "1"
 
 
+rpassword = "7.5"
+zeroize = "1"

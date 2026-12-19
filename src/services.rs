@@ -14,7 +14,15 @@ impl Service {
         Self {
             demo_mode: true,
             seed: Arc::new(tokio::sync::OnceCell::new()),
-            client: Client::demo(DemoConfig::new(7).latency(Duration::from_millis(120))),
+            client: Client::demo(
+                DemoConfig::new(7).latency(Duration::from_millis(
+                    std::env::var("FEDIBENCH_DEMO_LATENCY_MS")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(120)
+                        .min(3000),
+                )),
+            ),
             runtime: Arc::new(Runtime::new().expect("Tokio runtime")),
             session: Arc::new(Mutex::new(None)),
         }
@@ -37,6 +45,49 @@ impl Service {
             session: Arc::new(Mutex::new(None)),
             demo_mode: false,
             seed: Arc::new(tokio::sync::OnceCell::new()),
+        })
+    }
+    /// Interactive terminal onboarding keeps password and private-key fields out
+    /// of the native view state. The SDK owns credential persistence.
+    pub fn authenticate_terminal(&self, source_id: &str) -> anyhow::Result<()> {
+        use fedibelt_sdk::Protocol;
+        use zeroize::Zeroizing;
+        if self.demo_mode {
+            anyhow::bail!("Authentication is unavailable in demo mode");
+        }
+        let source = self
+            .client
+            .sources()
+            .iter()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown source"))?;
+        let prompt = |label: &str| rpassword::prompt_password(label).map(Zeroizing::new);
+        self.runtime.block_on(async {
+            match source.protocol {
+                Protocol::Atproto => {
+                    let identifier = prompt("Account identifier: ")?;
+                    let password = prompt("App password: ")?;
+                    self.client
+                        .authenticate_atproto_password(source_id, &identifier, &password)
+                        .await?;
+                }
+                Protocol::Lemmy => {
+                    let identifier = prompt("Username or email: ")?;
+                    let password = prompt("Password: ")?;
+                    self.client
+                        .authenticate_lemmy_password(source_id, &identifier, &password)
+                        .await?;
+                }
+                Protocol::Nostr => {
+                    let key = prompt("Private key: ")?;
+                    self.client.add_account(source_id, &key).await?;
+                }
+                _ => {
+                    let token = prompt("Existing access token: ")?;
+                    self.client.add_account(source_id, &token).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
         })
     }
     async fn seed_demo(&self) {

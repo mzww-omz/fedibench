@@ -13,7 +13,10 @@ actions!(
         Escape,
         NextPost,
         PreviousPost,
-        Quit
+        Quit,
+        CopyPostText,
+        FocusNext,
+        FocusPrevious
     ]
 );
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,7 @@ pub struct Bench {
     pub more: bool,
     pub message: Option<String>,
     pub media_only: bool,
+    pub compact_filters: bool,
     pub hide_reposts: bool,
     pub platform: Option<Protocol>,
     pub compose: bool,
@@ -64,6 +68,9 @@ pub struct Bench {
     pub new_posts: Vec<Post>,
     pub drag: Option<(bool, f32, f32)>,
     pub menu_post: Option<EntityId>,
+    pub thread: Option<(EntityId, usize, usize)>,
+    pub thread_task: Option<tokio::task::AbortHandle>,
+    pub text_selection: Option<(EntityId, usize, usize)>,
     pub media: HashMap<String, MediaState>,
     pub reply_to: Option<(String, String)>,
     pub publishing: bool,
@@ -97,9 +104,31 @@ impl Bench {
         let mut events = service.client.subscribe();
         let weak = cx.weak_entity();
         cx.spawn(async move |_, cx| {
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(fedibelt_sdk::EventSubscriptionError::Lagged { .. }) => {
+                        let _ = weak.update(cx, |b, cx| b.load(true, cx));
+                        continue;
+                    }
+                    Err(fedibelt_sdk::EventSubscriptionError::Closed) => break,
+                };
                 let _ = weak.update(cx, |this, cx| {
                     match event.payload {
+                        EventPayload::NewPost { post, .. }
+                            if !this.loading && !this.publishing && this.view == View::Home =>
+                        {
+                            if !this.posts.iter().any(|p| p.id == post.id)
+                                && !this.new_posts.iter().any(|p| p.id == post.id)
+                                && this.account.as_ref().is_none_or(|id| {
+                                    this.accounts.iter().any(|a| {
+                                        &a.id == id && a.source.protocol == post.id.protocol
+                                    })
+                                })
+                            {
+                                this.new_posts.push(post);
+                            }
+                        }
                         EventPayload::PostUpdated { post, .. } => {
                             if let Some(existing) = this.posts.iter_mut().find(|p| p.id == post.id)
                             {
@@ -156,6 +185,7 @@ impl Bench {
             more: false,
             message: None,
             media_only: false,
+            compact_filters: false,
             hide_reposts: false,
             platform: None,
             compose: false,
@@ -165,6 +195,9 @@ impl Bench {
             new_posts: vec![],
             drag: None,
             menu_post: None,
+            thread: None,
+            thread_task: None,
+            text_selection: None,
             media: HashMap::new(),
             reply_to: None,
             publishing: false,
@@ -216,6 +249,8 @@ impl Bench {
     }
     pub fn filter(&mut self) {
         let old = self.visible.len();
+        let scroll = self.list.logical_scroll_top();
+        let previous = self.visible.get(scroll.item_ix).copied();
         self.visible = self
             .posts
             .iter()
@@ -231,6 +266,17 @@ impl Bench {
             .map(|(i, _)| i)
             .collect();
         self.list.splice(0..old, self.visible.len());
+        if let Some(index) = previous.and_then(|old| self.visible.iter().position(|i| *i >= old)) {
+            self.list.scroll_to(ListOffset {
+                item_ix: index,
+                offset_in_item: scroll.offset_in_item,
+            });
+        } else {
+            self.list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+        }
     }
     pub fn navigate(&mut self, view: View, account: Option<String>, cx: &mut Context<Self>) {
         if let Some(task) = self.load_task.take() {
@@ -240,12 +286,23 @@ impl Bench {
         self.view = view;
         self.account = account;
         self.posts.clear();
+        self.visible.clear();
+        self.list.reset(0);
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
         self.new_posts.clear();
         self.failures.clear();
         self.message = None;
         self.more = false;
         self.selected = None;
-        self.filter();
+        self.text_selection = None;
+        self.thread = None;
+        self.menu_post = None;
+        if let Some(task) = self.thread_task.take() {
+            task.abort();
+        }
         self.generation += 1;
         self.loading = false;
         self.load(true, cx);
@@ -255,6 +312,7 @@ impl Bench {
             return;
         }
         self.loading = true;
+        let started = std::time::Instant::now();
         self.message = None;
         let generation = self.generation;
         let mut service = self.service.clone();
@@ -300,6 +358,12 @@ impl Bench {
                         return;
                     }
                     b.accounts = accounts;
+                    if std::env::var_os("FEDIBENCH_PROFILE").is_some() {
+                        eprintln!(
+                            "timeline operation completed in {} ms",
+                            started.elapsed().as_millis()
+                        );
+                    }
                     b.loading = false;
                     b.load_task = None;
                     match result {
@@ -342,7 +406,13 @@ impl Bench {
                                     })
                                     .map(|(i, _)| i)
                                     .collect();
-                                if old <= b.visible.len() {
+                                if old == 0 {
+                                    b.list.reset(b.visible.len());
+                                    b.list.scroll_to(ListOffset {
+                                        item_ix: 0,
+                                        offset_in_item: px(0.),
+                                    });
+                                } else if old <= b.visible.len() {
                                     b.list.splice(old..old, b.visible.len() - old);
                                 } else {
                                     b.list.reset(b.visible.len());
@@ -416,6 +486,37 @@ impl Bench {
                 };
                 b.media.insert(url, state);
                 cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    pub fn select_post(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.selected.as_ref() == Some(&id) {
+            return;
+        }
+        self.selected = Some(id.clone());
+        self.thread = None;
+        self.menu_post = None;
+        if let Some(task) = self.thread_task.take() {
+            task.abort();
+        }
+        let client = self.service.client.clone();
+        let request = id.clone();
+        let handle = self
+            .service
+            .runtime
+            .spawn(async move { client.thread(&request.source_id, &request.remote_id).await });
+        self.thread_task = Some(handle.abort_handle());
+        cx.spawn(async move |this, cx| {
+            let result = handle.await;
+            let _ = this.update(cx, |b, cx| {
+                if b.selected.as_ref() == Some(&id) {
+                    if let Ok(Ok(thread)) = result {
+                        b.thread = Some((id, thread.ancestors.len(), thread.descendants.len()));
+                    }
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -602,7 +703,7 @@ impl Bench {
             pos.saturating_add_signed(delta)
         }
         .min(self.visible.len() - 1);
-        self.selected = Some(self.posts[self.visible[pos]].id.clone());
+        self.select_post(self.posts[self.visible[pos]].id.clone(), cx);
         self.list.scroll_to_reveal_item(pos);
         cx.notify();
     }
@@ -614,14 +715,14 @@ impl Render for Bench {
         self.search_input.update(cx, |input, _| input.set_theme(t));
         let width: f32 = window.viewport_size().width.into();
         let left = self.prefs.menu_visible && width >= self.prefs.menu_width + 390.;
-        let right = self.prefs.widgets_visible
-            && width
-                >= self.prefs.widget_width
-                    + if left {
-                        self.prefs.menu_width + 430.
-                    } else {
-                        430.
-                    };
+        let inspector_fits = width
+            >= self.prefs.widget_width
+                + if left {
+                    self.prefs.menu_width + 430.
+                } else {
+                    430.
+                };
+        let right = self.prefs.widgets_visible && inspector_fits;
         let root = div()
             .id("bench")
             .track_focus(&self.focus)
@@ -646,6 +747,7 @@ impl Render for Bench {
                 b.focus.focus(window);
                 b.compose = false;
                 b.menu_post = None;
+                b.compact_filters = false;
                 cx.notify()
             }))
             .on_action(cx.listener(|b, _: &NextPost, _, cx| {
@@ -659,6 +761,16 @@ impl Render for Bench {
                 }
             }))
             .on_action(|_: &Quit, _, cx| cx.quit())
+            .on_action(|_: &FocusNext, window, _| window.focus_next())
+            .on_action(|_: &FocusPrevious, window, _| window.focus_prev())
+            .on_action(cx.listener(|b, _: &CopyPostText, _, cx| {
+                if let Some((id, start, end)) = &b.text_selection
+                    && let Some(p) = b.posts.iter().find(|p| &p.id == id)
+                    && let Some(text) = p.content.get((*start).min(*end)..(*start).max(*end))
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+            }))
             .on_key_down(cx.listener(|b, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "enter" && b.view == View::Search && !b.compose {
                     b.search(cx);
@@ -690,7 +802,12 @@ impl Render for Bench {
         .when(!left && self.prefs.menu_visible, |d| {
             d.child(views::menu::compact(self, cx))
         })
-        .child(views::timeline::render(self, cx, self.prefs.menu_visible))
+        .child(views::timeline::render(
+            self,
+            cx,
+            self.prefs.menu_visible,
+            inspector_fits,
+        ))
         .when(right, |d| {
             d.child(self.divider(false, cx))
                 .child(views::widgets::render(self, cx))
@@ -722,5 +839,19 @@ impl Bench {
                     ));
                 }),
             )
+    }
+}
+
+impl Drop for Bench {
+    fn drop(&mut self) {
+        if let Some(task) = self.load_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.thread_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.auth_task.take() {
+            task.abort();
+        }
     }
 }
